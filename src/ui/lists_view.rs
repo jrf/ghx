@@ -5,6 +5,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{List, ListItem, ListState, Paragraph, Wrap},
 };
+use std::collections::HashMap;
 use std::sync::mpsc;
 use std::thread;
 
@@ -28,7 +29,14 @@ pub struct ListsView {
     filtered_name_indices: Vec<usize>,
     filtered_indices: Vec<usize>,
     rx: Option<mpsc::Receiver<Result<Vec<UserList>, String>>>,
+    /// Repositories per list id, fetched lazily when a list is opened.
+    items: HashMap<String, Vec<Repo>>,
+    items_loading: Option<String>,
+    items_error: Option<String>,
+    items_rx: Option<mpsc::Receiver<ItemsResult>>,
 }
+
+type ItemsResult = (String, Result<Vec<Repo>, String>);
 
 impl ListsView {
     pub fn new() -> Self {
@@ -45,6 +53,10 @@ impl ListsView {
             filtered_name_indices: Vec::new(),
             filtered_indices: Vec::new(),
             rx: None,
+            items: HashMap::new(),
+            items_loading: None,
+            items_error: None,
+            items_rx: None,
         }
     }
 
@@ -56,18 +68,56 @@ impl ListsView {
     }
 
     pub fn has_error(&self) -> bool {
-        self.error.is_some()
+        match self.mode {
+            ListsMode::Names => self.error.is_some(),
+            ListsMode::Repos => self.items_error.is_some(),
+        }
     }
 
+    /// Reloads whatever is currently shown: the repos of the open list, or
+    /// the list names.
     pub fn retry(&mut self) {
-        if !self.loading {
-            self.load();
+        match self.mode {
+            ListsMode::Repos => {
+                if self.items_loading.is_none()
+                    && let Some(id) = self.current_list_id()
+                {
+                    self.load_items(id);
+                }
+            }
+            ListsMode::Names => {
+                if !self.loading {
+                    self.load();
+                }
+            }
         }
+    }
+
+    fn current_list_id(&self) -> Option<String> {
+        self.lists.get(self.selected_list).map(|l| l.id.clone())
+    }
+
+    fn current_repos(&self) -> Option<&Vec<Repo>> {
+        let list = self.lists.get(self.selected_list)?;
+        self.items.get(&list.id)
+    }
+
+    fn load_items(&mut self, list_id: String) {
+        self.items_loading = Some(list_id.clone());
+        self.items_error = None;
+        let (tx, rx) = mpsc::channel::<ItemsResult>();
+        self.items_rx = Some(rx);
+
+        thread::spawn(move || {
+            let result = gh::list_items(&list_id).map_err(|e| e.to_string());
+            let _ = tx.send((list_id, result));
+        });
     }
 
     fn load(&mut self) {
         self.loading = true;
         self.error = None;
+        self.items.clear();
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
 
@@ -91,6 +141,24 @@ impl ListsView {
                 Err(e) => self.error = Some(e),
             }
         }
+
+        if let Some(ref rx) = self.items_rx
+            && let Ok((list_id, result)) = rx.try_recv()
+        {
+            self.items_rx = None;
+            self.items_loading = None;
+            match result {
+                Ok(repos) => {
+                    self.items.insert(list_id.clone(), repos);
+                    if self.is_browsing_repos()
+                        && self.current_list_id().as_deref() == Some(list_id.as_str())
+                    {
+                        self.refilter();
+                    }
+                }
+                Err(e) => self.items_error = Some(e),
+            }
+        }
     }
 
     pub fn is_browsing_repos(&self) -> bool {
@@ -103,10 +171,10 @@ impl ListsView {
 
     pub fn selected_repo(&self) -> Option<&Repo> {
         if let ListsMode::Repos = self.mode {
-            let list = self.lists.get(self.selected_list)?;
+            let repos = self.current_repos()?;
             let idx = self.repo_state.selected()?;
             let &real = self.filtered_indices.get(idx)?;
-            list.repos.get(real)
+            repos.get(real)
         } else {
             None
         }
@@ -123,7 +191,14 @@ impl ListsView {
                     self.mode = ListsMode::Repos;
                     self.filter.clear();
                     self.filtering = false;
+                    self.items_error = None;
                     self.refilter();
+                    if let Some(id) = self.current_list_id()
+                        && !self.items.contains_key(&id)
+                        && self.items_loading.as_deref() != Some(id.as_str())
+                    {
+                        self.load_items(id);
+                    }
                 }
             }
             ListsMode::Repos => {}
@@ -162,13 +237,17 @@ impl ListsView {
             return;
         }
 
-        if let Some(list) = self.lists.get(self.selected_list) {
+        let Some(repos) = self.current_repos() else {
+            self.filtered_indices.clear();
+            self.repo_state.select(None);
+            return;
+        };
+        {
             if self.filter.is_empty() {
-                self.filtered_indices = (0..list.repos.len()).collect();
+                self.filtered_indices = (0..repos.len()).collect();
             } else {
                 let query = self.filter.to_lowercase();
-                self.filtered_indices = list
-                    .repos
+                self.filtered_indices = repos
                     .iter()
                     .enumerate()
                     .filter(|(_, r)| {
@@ -223,10 +302,7 @@ impl ListsView {
     fn total_len(&self) -> usize {
         match self.mode {
             ListsMode::Names => self.lists.len(),
-            ListsMode::Repos => self
-                .lists
-                .get(self.selected_list)
-                .map_or(0, |list| list.repos.len()),
+            ListsMode::Repos => self.current_repos().map_or(0, Vec::len),
         }
     }
 
@@ -335,7 +411,7 @@ impl ListsView {
 
         match self.mode {
             ListsMode::Names => self.render_names(f, content_area),
-            ListsMode::Repos => self.render_repos(f, content_area),
+            ListsMode::Repos => self.render_repos(f, content_area, tick),
         }
     }
 
@@ -354,7 +430,7 @@ impl ListsView {
             .iter()
             .map(|&index| {
                 let list = &self.lists[index];
-                let count = list.repos.len();
+                let count = list.item_count;
                 ListItem::new(Line::from(vec![
                     Span::styled(&list.name, style_normal()),
                     Span::styled(format!(" ({count})"), style_dim()),
@@ -369,8 +445,27 @@ impl ListsView {
         f.render_stateful_widget(list, area, &mut self.name_state);
     }
 
-    fn render_repos(&mut self, f: &mut Frame, area: Rect) {
-        let Some(user_list) = self.lists.get(self.selected_list) else {
+    fn render_repos(&mut self, f: &mut Frame, area: Rect, tick: usize) {
+        if let Some(ref err) = self.items_error {
+            let message = vec![
+                Line::from(Span::styled(
+                    format!(" Could not load list: {err}"),
+                    Style::default().fg(red()),
+                )),
+                Line::from(vec![
+                    Span::styled(" r", style_key()),
+                    Span::styled(" Retry", style_dim()),
+                ]),
+            ];
+            f.render_widget(Paragraph::new(message).wrap(Wrap { trim: false }), area);
+            return;
+        }
+        let Some(repos) = self
+            .lists
+            .get(self.selected_list)
+            .and_then(|l| self.items.get(&l.id))
+        else {
+            f.render_widget(spinner_line(tick, "Loading repositories..."), area);
             return;
         };
         if self.filtered_indices.is_empty() {
@@ -387,7 +482,7 @@ impl ListsView {
             .filtered_indices
             .iter()
             .map(|&idx| {
-                let repo = &user_list.repos[idx];
+                let repo = &repos[idx];
                 let mut spans = vec![Span::styled(&repo.full_name, style_normal())];
                 if repo.is_private {
                     spans.push(Span::styled(" ⊝", style_purple()));

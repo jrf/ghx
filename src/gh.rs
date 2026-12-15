@@ -542,34 +542,63 @@ pub fn open_in_browser(url: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone)]
 pub struct UserList {
+    pub id: String,
     pub name: String,
-    pub repos: Vec<Repo>,
+    pub item_count: u32,
 }
 
-pub fn list_user_lists() -> Result<Vec<UserList>> {
-    let query = r#"{ viewer { lists(first: 20) { nodes { name items(first: 50) { nodes { ... on Repository { nameWithOwner description stargazerCount isPrivate updatedAt } } } } } } }"#;
-    let out = run(&["api", "graphql", "-f", &format!("query={query}")])?;
-    #[derive(Deserialize)]
-    struct RepoNode {
-        #[serde(alias = "nameWithOwner")]
-        name_with_owner: Option<String>,
-        description: Option<String>,
-        #[serde(alias = "stargazerCount", default)]
-        stargazer_count: u32,
-        #[serde(alias = "isPrivate", default)]
-        is_private: bool,
-        #[serde(alias = "updatedAt")]
-        updated_at: Option<String>,
+/// Runs a GraphQL query, retrying once on gateway errors (GitHub returns
+/// 502/504 when a query takes too long to resolve).
+fn run_graphql(args: &[&str]) -> Result<String> {
+    match run(args) {
+        Err(e) if is_gateway_error(&e.to_string()) => run(args),
+        other => other,
     }
+}
+
+fn is_gateway_error(message: &str) -> bool {
+    ["HTTP 502", "HTTP 503", "HTTP 504"]
+        .iter()
+        .any(|code| message.contains(code))
+}
+
+/// `gh api --paginate` emits one JSON document per page, concatenated.
+fn parse_pages<T: serde::de::DeserializeOwned>(out: &str) -> Result<Vec<T>> {
+    serde_json::Deserializer::from_str(out)
+        .into_iter::<T>()
+        .map(|page| page.map_err(Into::into))
+        .collect()
+}
+
+/// Fetches list metadata only (names and item counts). Repositories are
+/// fetched per list with [`list_items`]; loading every list's items in one
+/// query times out with HTTP 502 for accounts with large lists.
+pub fn list_user_lists() -> Result<Vec<UserList>> {
+    let query = "query($endCursor: String) { viewer { lists(first: 100, after: $endCursor) { \
+                 pageInfo { hasNextPage endCursor } nodes { id name items { totalCount } } } } }";
+    let out = run_graphql(&[
+        "api",
+        "graphql",
+        "--paginate",
+        "-f",
+        &format!("query={query}"),
+    ])?;
+    parse_user_lists(&out)
+}
+
+fn parse_user_lists(out: &str) -> Result<Vec<UserList>> {
     #[derive(Deserialize)]
-    struct Items {
-        nodes: Vec<RepoNode>,
+    struct Count {
+        #[serde(rename = "totalCount", default)]
+        total_count: u32,
     }
     #[derive(Deserialize)]
     struct ListNode {
+        id: String,
         name: String,
-        items: Items,
+        items: Count,
     }
     #[derive(Deserialize)]
     struct Nodes {
@@ -587,29 +616,77 @@ pub fn list_user_lists() -> Result<Vec<UserList>> {
     struct Resp {
         data: Data,
     }
-    let resp: Resp = serde_json::from_str(&out)?;
-    Ok(resp
-        .data
-        .viewer
-        .lists
-        .nodes
+    let pages: Vec<Resp> = parse_pages(out)?;
+    Ok(pages
         .into_iter()
+        .flat_map(|page| page.data.viewer.lists.nodes)
         .map(|list| UserList {
+            id: list.id,
             name: list.name,
-            repos: list
-                .items
-                .nodes
-                .into_iter()
-                .filter_map(|n| {
-                    Some(Repo {
-                        full_name: n.name_with_owner?,
-                        description: n.description,
-                        is_private: n.is_private,
-                        star_count: n.stargazer_count,
-                        updated_at: n.updated_at,
-                    })
-                })
-                .collect(),
+            item_count: list.items.total_count,
+        })
+        .collect())
+}
+
+/// Fetches every repository in a single GitHub List, paginating 100 at a time.
+pub fn list_items(list_id: &str) -> Result<Vec<Repo>> {
+    let query = "query($id: ID!, $endCursor: String) { node(id: $id) { ... on UserList { \
+                 items(first: 100, after: $endCursor) { pageInfo { hasNextPage endCursor } \
+                 nodes { ... on Repository { nameWithOwner description stargazerCount isPrivate updatedAt } } } } } }";
+    let out = run_graphql(&[
+        "api",
+        "graphql",
+        "--paginate",
+        "-f",
+        &format!("query={query}"),
+        "-f",
+        &format!("id={list_id}"),
+    ])?;
+    parse_list_items(&out)
+}
+
+fn parse_list_items(out: &str) -> Result<Vec<Repo>> {
+    #[derive(Deserialize)]
+    struct RepoNode {
+        #[serde(rename = "nameWithOwner")]
+        name_with_owner: Option<String>,
+        description: Option<String>,
+        #[serde(rename = "stargazerCount", default)]
+        stargazer_count: u32,
+        #[serde(rename = "isPrivate", default)]
+        is_private: bool,
+        #[serde(rename = "updatedAt")]
+        updated_at: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct Items {
+        nodes: Vec<RepoNode>,
+    }
+    #[derive(Deserialize)]
+    struct ListNode {
+        items: Items,
+    }
+    #[derive(Deserialize)]
+    struct Data {
+        node: Option<ListNode>,
+    }
+    #[derive(Deserialize)]
+    struct Resp {
+        data: Data,
+    }
+    let pages: Vec<Resp> = parse_pages(out)?;
+    Ok(pages
+        .into_iter()
+        .filter_map(|page| page.data.node)
+        .flat_map(|list| list.items.nodes)
+        .filter_map(|n| {
+            Some(Repo {
+                full_name: n.name_with_owner?,
+                description: n.description,
+                is_private: n.is_private,
+                star_count: n.stargazer_count,
+                updated_at: n.updated_at,
+            })
         })
         .collect())
 }
@@ -636,6 +713,39 @@ mod tests {
 
         assert_eq!(label, "gh api graphql");
         assert!(!label.contains("query="));
+    }
+
+    #[test]
+    fn parses_paginated_user_lists() {
+        let out = concat!(
+            r#"{"data":{"viewer":{"lists":{"pageInfo":{"hasNextPage":true,"endCursor":"a"},"nodes":[{"id":"L1","name":"one","items":{"totalCount":3}}]}}}}"#,
+            r#"{"data":{"viewer":{"lists":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"L2","name":"two","items":{"totalCount":0}}]}}}}"#,
+        );
+        let lists = parse_user_lists(out).expect("paginated lists should parse");
+        assert_eq!(lists.len(), 2);
+        assert_eq!(lists[0].id, "L1");
+        assert_eq!(lists[0].item_count, 3);
+        assert_eq!(lists[1].name, "two");
+    }
+
+    #[test]
+    fn parses_paginated_list_items_skipping_non_repos() {
+        let out = concat!(
+            r#"{"data":{"node":{"items":{"pageInfo":{"hasNextPage":true,"endCursor":"a"},"nodes":[{"nameWithOwner":"example/one","description":null,"stargazerCount":5,"isPrivate":false,"updatedAt":"2024-01-01T00:00:00Z"},{}]}}}}"#,
+            "\n",
+            r#"{"data":{"node":{"items":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"nameWithOwner":"example/two","description":"d","stargazerCount":0,"isPrivate":true,"updatedAt":null}]}}}}"#,
+        );
+        let repos = parse_list_items(out).expect("paginated items should parse");
+        assert_eq!(repos.len(), 2);
+        assert_eq!(repos[0].full_name, "example/one");
+        assert_eq!(repos[0].star_count, 5);
+        assert!(repos[1].is_private);
+    }
+
+    #[test]
+    fn detects_gateway_errors() {
+        assert!(is_gateway_error("gh api graphql failed: gh: HTTP 502"));
+        assert!(!is_gateway_error("gh api graphql failed: HTTP 401"));
     }
 
     fn notification(kind: &str, url: Option<&str>) -> Notification {

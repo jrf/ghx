@@ -134,26 +134,19 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> anyhow::Result<()> {
 
             // Theme picker input
             if app.show_theme_picker {
+                // Typing filters, so moving uses the arrows (or Ctrl-p/Ctrl-n).
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                 match key.code {
-                    KeyCode::Char('j') | KeyCode::Down => {
-                        let next = (app.theme_index + 1).min(app.themes.len().saturating_sub(1));
-                        app.theme_picker_select(next);
-                    }
-                    KeyCode::Char('k') | KeyCode::Up => {
-                        let prev = app.theme_index.saturating_sub(1);
-                        app.theme_picker_select(prev);
-                    }
-                    KeyCode::Char('g') | KeyCode::Home => {
-                        app.theme_picker_select(0);
-                    }
-                    KeyCode::Char('G') | KeyCode::End => {
-                        let last = app.themes.len().saturating_sub(1);
-                        app.theme_picker_select(last);
-                    }
+                    KeyCode::Down => app.theme_picker_move_down(),
+                    KeyCode::Char('n') if ctrl => app.theme_picker_move_down(),
+                    KeyCode::Up => app.theme_picker_move_up(),
+                    KeyCode::Char('p') if ctrl => app.theme_picker_move_up(),
+                    KeyCode::Home => app.theme_picker_select(0),
+                    KeyCode::End => app.theme_picker_move_to_last(),
                     KeyCode::Enter => app.theme_picker_confirm(),
-                    KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('t') => {
-                        app.theme_picker_cancel();
-                    }
+                    KeyCode::Esc => app.theme_picker_cancel(),
+                    KeyCode::Backspace => app.theme_picker_backspace(),
+                    KeyCode::Char(c) if !ctrl => app.theme_picker_type(c),
                     _ => {}
                 }
                 continue;
@@ -1049,10 +1042,14 @@ fn draw_actions(f: &mut Frame, app: &App, area: Rect) {
     );
 }
 
+const THEME_HINT: &str = " ↑↓ preview  enter select  esc cancel";
+
 fn draw_theme_picker(f: &mut Frame, app: &App, area: Rect) {
-    let count = app.themes.len();
-    let width = 40u16;
-    let height = (count as u16 + 4).min(area.height.saturating_sub(4));
+    // Sized to the whole catalog (not the current matches), so the box keeps
+    // its size while you type.
+    let count = app.themes.len().max(1);
+    let width = 40u16.max(THEME_HINT.chars().count() as u16 + 3);
+    let height = (count as u16 + 5).min(area.height.saturating_sub(4));
 
     let x = area.x + (area.width.saturating_sub(width)) / 2;
     let y = area.y + (area.height.saturating_sub(height)) / 2;
@@ -1080,24 +1077,42 @@ fn draw_theme_picker(f: &mut Frame, app: &App, area: Rect) {
     let inner = block.inner(popup);
     f.render_widget(block, popup);
 
-    // Visible window for scrolling
-    let visible = inner.height.saturating_sub(2) as usize; // reserve 2 lines for status
-    let scroll_offset = if app.theme_index >= visible {
-        app.theme_index - visible + 1
+    // Filter input on the first line
+    let filter_line = if app.theme_filter.is_empty() {
+        Line::from(Span::styled(" type to filter...", style_dim()))
     } else {
-        0
+        Line::from(vec![
+            Span::styled(" > ", style_key()),
+            Span::styled(format!("{}\u{2588}", app.theme_filter), style_normal()),
+        ])
     };
+    f.render_widget(filter_line, Rect::new(inner.x, inner.y, inner.width, 1));
 
-    // Render theme list
-    for (i, (name, _)) in app.themes.iter().enumerate().skip(scroll_offset) {
-        let row = i - scroll_offset;
-        if row >= visible {
-            break;
-        }
-        let ly = inner.y + row as u16;
+    // Visible window for scrolling: filter line + blank above, status below
+    let list_y = inner.y + 2;
+    let visible = inner.height.saturating_sub(3).max(1) as usize;
+    let scroll_offset = app.theme_selected.saturating_sub(visible - 1);
+
+    if app.theme_filtered.is_empty() {
+        f.render_widget(
+            Line::from(Span::styled("    no matching theme", style_dim())),
+            Rect::new(inner.x, list_y, inner.width, 1),
+        );
+    }
+
+    // Render matching themes
+    for (i, name) in app
+        .theme_filtered
+        .iter()
+        .map(|&index| &app.themes[index].0)
+        .enumerate()
+        .skip(scroll_offset)
+        .take(visible)
+    {
+        let ly = list_y + (i - scroll_offset) as u16;
 
         let display = name.replace('-', " ");
-        let line = if i == app.theme_index {
+        let line = if i == app.theme_selected {
             Line::from(vec![
                 Span::styled("  › ", style_selected()),
                 Span::styled(
@@ -1119,14 +1134,7 @@ fn draw_theme_picker(f: &mut Frame, app: &App, area: Rect) {
 
     // Status line at bottom of popup
     let status_y = inner.y + inner.height - 1;
-    let status = Line::from(vec![
-        Span::styled(" j/k", style_key()),
-        Span::styled(":select  ", style_dim()),
-        Span::styled("enter", style_key()),
-        Span::styled(":ok  ", style_dim()),
-        Span::styled("esc", style_key()),
-        Span::styled(":cancel", style_dim()),
-    ]);
+    let status = Line::from(Span::styled(THEME_HINT, style_dim()));
     f.render_widget(status, Rect::new(inner.x, status_y, inner.width, 1));
 }
 

@@ -79,7 +79,7 @@ ghx              # jump straight to issues/PRs for this repo
 | `/` | Filter the current list or edit repository search |
 | `A` | Switch the active GitHub CLI account and reload |
 | `a` | Show actions available on the current screen |
-| `t` | Open the theme picker |
+| `t` | Open the theme picker (type to filter, ↑/↓ to preview) |
 | `?` | Show screen-aware help |
 | `q` / `Ctrl+C` | Quit |
 

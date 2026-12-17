@@ -47,6 +47,12 @@ pub struct App {
     pub themes: Vec<(String, Theme)>,
     pub theme_index: usize,
     pub original_theme_index: usize,
+    /// Text typed into the theme picker to narrow the list.
+    pub theme_filter: String,
+    /// Indices into `themes` that match `theme_filter`, in catalog order.
+    pub theme_filtered: Vec<usize>,
+    /// Highlighted row, as a position in `theme_filtered`.
+    pub theme_selected: usize,
     item_origin: Screen,
 }
 
@@ -80,6 +86,9 @@ impl App {
             themes,
             theme_index,
             original_theme_index: 0,
+            theme_filter: String::new(),
+            theme_filtered: Vec::new(),
+            theme_selected: 0,
             item_origin: Screen::Home,
         }
     }
@@ -114,14 +123,81 @@ impl App {
 
     pub fn open_theme_picker(&mut self) {
         self.original_theme_index = self.theme_index;
+        self.theme_filter.clear();
+        self.rebuild_theme_filter();
+        self.theme_selected = self
+            .theme_filtered
+            .iter()
+            .position(|&i| i == self.theme_index)
+            .unwrap_or(0);
         self.show_theme_picker = true;
     }
 
-    pub fn theme_picker_select(&mut self, index: usize) {
-        if index < self.themes.len() {
+    /// Keep themes whose name contains every typed word ("night moon" finds
+    /// "tokyo night moon"), ignoring case.
+    fn rebuild_theme_filter(&mut self) {
+        let terms: Vec<String> = self
+            .theme_filter
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect();
+        self.theme_filtered = self
+            .themes
+            .iter()
+            .enumerate()
+            .filter(|(_, (name, _))| {
+                let name = name.replace('-', " ").to_lowercase();
+                terms.iter().all(|term| name.contains(term))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        self.theme_selected = 0;
+    }
+
+    /// Preview the highlighted theme; with no match, show the original
+    /// rather than whatever was last highlighted.
+    fn preview_selected_theme(&mut self) {
+        let index = self
+            .theme_filtered
+            .get(self.theme_selected)
+            .copied()
+            .unwrap_or(self.original_theme_index);
+        if let Some((_, theme)) = self.themes.get(index) {
             self.theme_index = index;
-            theme::set_theme(self.themes[index].1.clone());
+            theme::set_theme(theme.clone());
         }
+    }
+
+    pub fn theme_picker_select(&mut self, position: usize) {
+        if position < self.theme_filtered.len() {
+            self.theme_selected = position;
+            self.preview_selected_theme();
+        }
+    }
+
+    pub fn theme_picker_move_down(&mut self) {
+        let last = self.theme_filtered.len().saturating_sub(1);
+        self.theme_picker_select((self.theme_selected + 1).min(last));
+    }
+
+    pub fn theme_picker_move_up(&mut self) {
+        self.theme_picker_select(self.theme_selected.saturating_sub(1));
+    }
+
+    pub fn theme_picker_move_to_last(&mut self) {
+        self.theme_picker_select(self.theme_filtered.len().saturating_sub(1));
+    }
+
+    pub fn theme_picker_type(&mut self, c: char) {
+        self.theme_filter.push(c);
+        self.rebuild_theme_filter();
+        self.preview_selected_theme();
+    }
+
+    pub fn theme_picker_backspace(&mut self) {
+        self.theme_filter.pop();
+        self.rebuild_theme_filter();
+        self.preview_selected_theme();
     }
 
     pub fn theme_picker_confirm(&mut self) {
@@ -335,5 +411,63 @@ mod tests {
 
         assert_eq!(app.tab, Tab::Repos);
         assert_eq!(app.repo_list.active_source_index(), 1);
+    }
+
+    fn app_with_themes(names: &[&str]) -> App {
+        let mut app = App::new(None);
+        // Reuse the current palette so previews don't change colors that
+        // other tests read from the global theme.
+        let palette = theme::current();
+        app.themes = names
+            .iter()
+            .map(|name| (name.to_string(), palette.clone()))
+            .collect();
+        app.theme_index = 0;
+        app
+    }
+
+    #[test]
+    fn theme_filter_matches_every_word_in_any_order() {
+        let mut app = app_with_themes(&[
+            "catppuccin-mocha",
+            "tokyo-night",
+            "tokyo-night-moon",
+            "tokyo-night-storm",
+        ]);
+        app.open_theme_picker();
+        for c in "MOON night".chars() {
+            app.theme_picker_type(c);
+        }
+        assert_eq!(app.theme_filtered, vec![2]);
+        assert_eq!(app.theme_index, 2);
+
+        for _ in 0.."MOON night".len() {
+            app.theme_picker_backspace();
+        }
+        for c in "tokyo".chars() {
+            app.theme_picker_type(c);
+        }
+        app.theme_picker_move_down();
+        app.theme_picker_move_down();
+        app.theme_picker_move_down(); // stops at the last match
+        assert_eq!(app.theme_index, 3);
+
+        app.theme_picker_type('z');
+        assert!(app.theme_filtered.is_empty());
+        assert_eq!(app.theme_index, 0, "no match previews the original theme");
+    }
+
+    #[test]
+    fn theme_picker_opens_on_current_theme_and_cancel_restores_it() {
+        let mut app = app_with_themes(&["one", "two", "three"]);
+        app.theme_index = 1;
+        app.open_theme_picker();
+        assert_eq!(app.theme_selected, 1);
+
+        app.theme_picker_move_down();
+        assert_eq!(app.theme_index, 2);
+        app.theme_picker_cancel();
+        assert_eq!(app.theme_index, 1);
+        assert!(!app.show_theme_picker);
     }
 }

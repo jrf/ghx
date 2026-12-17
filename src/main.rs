@@ -9,9 +9,9 @@ use crossterm::event::{self, Event, KeyCode, KeyModifiers};
 use ratatui::{
     DefaultTerminal, Frame,
     layout::{Constraint, Layout, Rect},
-    style::Style,
+    style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders},
+    widgets::{Block, Borders, Clear, Paragraph},
 };
 use std::time::Duration;
 use ui::*;
@@ -1044,98 +1044,98 @@ fn draw_actions(f: &mut Frame, app: &App, area: Rect) {
 
 const THEME_HINT: &str = " ↑↓ preview  enter select  esc cancel";
 
+/// Width that fits the longest theme name, the row prefix and the hint line.
+fn theme_picker_content_width(app: &App) -> u16 {
+    let longest = app
+        .themes
+        .iter()
+        .map(|(name, _)| name.chars().count())
+        .max()
+        .unwrap_or(0);
+    (longest + 3).max(THEME_HINT.chars().count()) as u16 + 1
+}
+
+/// Mirrors cairn's theme popup: filter line, matches, hint, no gaps.
 fn draw_theme_picker(f: &mut Frame, app: &App, area: Rect) {
+    let t = theme::current();
     // Sized to the whole catalog (not the current matches), so the box keeps
     // its size while you type.
-    let count = app.themes.len().max(1);
-    let width = 40u16.max(THEME_HINT.chars().count() as u16 + 3);
-    let height = (count as u16 + 5).min(area.height.saturating_sub(4));
+    let rows = app.themes.len().max(1) as u16;
+    let height = (rows + 4).min(area.height.saturating_sub(2)).max(5);
+    let width = (theme_picker_content_width(app) + 2).min(area.width.saturating_sub(4));
+    let popup = Rect::new(
+        area.x + area.width.saturating_sub(width) / 2,
+        area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height.min(area.height),
+    );
 
-    let x = area.x + (area.width.saturating_sub(width)) / 2;
-    let y = area.y + (area.height.saturating_sub(height)) / 2;
-    let popup = Rect::new(x, y, width.min(area.width), height.min(area.height));
+    f.render_widget(Clear, popup);
 
-    // Clear popup area
-    let bg_style = Style::default().bg(bg()).fg(bg());
-    let buf = f.buffer_mut();
-    for py in popup.y..popup.y + popup.height {
-        for px in popup.x..popup.x + popup.width {
-            if px < area.x + area.width && py < area.y + area.height {
-                let cell = &mut buf[(px, py)];
-                cell.set_char(' ');
-                cell.set_style(bg_style);
-            }
-        }
-    }
-
-    // Draw border
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(accent()))
-        .title(Span::styled(" Theme ", style_bold().fg(accent())))
-        .style(Style::default().bg(bg()));
+        .style(Style::default().bg(t.popup_bg))
+        .border_style(Style::default().fg(t.popup_border))
+        .title(" Theme ")
+        .title_style(Style::default().fg(t.accent).add_modifier(Modifier::BOLD));
     let inner = block.inner(popup);
     f.render_widget(block, popup);
 
-    // Filter input on the first line
+    let chunks = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .split(inner);
+
+    let s_text = Style::default().fg(t.fg);
+    let s_dim = Style::default().fg(t.dim);
+
     let filter_line = if app.theme_filter.is_empty() {
-        Line::from(Span::styled(" type to filter...", style_dim()))
+        Line::from(Span::styled(" type to filter...", s_dim))
     } else {
         Line::from(vec![
-            Span::styled(" > ", style_key()),
-            Span::styled(format!("{}\u{2588}", app.theme_filter), style_normal()),
+            Span::styled(" > ", Style::default().fg(t.accent)),
+            Span::styled(app.theme_filter.as_str(), s_text),
         ])
     };
-    f.render_widget(filter_line, Rect::new(inner.x, inner.y, inner.width, 1));
+    f.render_widget(Paragraph::new(filter_line), chunks[0]);
 
-    // Visible window for scrolling: filter line + blank above, status below
-    let list_y = inner.y + 2;
-    let visible = inner.height.saturating_sub(3).max(1) as usize;
-    let scroll_offset = app.theme_selected.saturating_sub(visible - 1);
+    let max_visible = usize::from(chunks[1].height).max(1);
+    let scroll = app
+        .theme_selected
+        .saturating_sub(max_visible.saturating_sub(1));
 
-    if app.theme_filtered.is_empty() {
-        f.render_widget(
-            Line::from(Span::styled("    no matching theme", style_dim())),
-            Rect::new(inner.x, list_y, inner.width, 1),
-        );
-    }
-
-    // Render matching themes
-    for (i, name) in app
+    let mut lines: Vec<Line> = app
         .theme_filtered
         .iter()
         .map(|&index| &app.themes[index].0)
         .enumerate()
-        .skip(scroll_offset)
-        .take(visible)
-    {
-        let ly = list_y + (i - scroll_offset) as u16;
-
-        let display = name.replace('-', " ");
-        let line = if i == app.theme_selected {
-            Line::from(vec![
-                Span::styled("  › ", style_selected()),
-                Span::styled(
-                    format!(
-                        "{display:<width$}",
-                        width = (inner.width as usize).saturating_sub(5)
-                    ),
-                    style_selected().bg(border()),
-                ),
-            ])
-        } else {
-            Line::from(vec![
-                Span::raw("    "),
-                Span::styled(display, style_normal()),
-            ])
-        };
-        f.render_widget(line, Rect::new(inner.x, ly, inner.width, 1));
+        .skip(scroll)
+        .take(max_visible)
+        .map(|(i, name)| {
+            let is_selected = i == app.theme_selected;
+            let prefix = if is_selected { " > " } else { "   " };
+            let style = if is_selected {
+                Style::default()
+                    .fg(t.fg)
+                    .bg(t.cursor_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                s_text
+            };
+            Line::from(Span::styled(format!("{prefix}{name}"), style))
+        })
+        .collect();
+    if lines.is_empty() {
+        lines.push(Line::from(Span::styled("   no matching theme", s_dim)));
     }
+    f.render_widget(Paragraph::new(lines), chunks[1]);
 
-    // Status line at bottom of popup
-    let status_y = inner.y + inner.height - 1;
-    let status = Line::from(Span::styled(THEME_HINT, style_dim()));
-    f.render_widget(status, Rect::new(inner.x, status_y, inner.width, 1));
+    f.render_widget(
+        Paragraph::new(Line::from(Span::styled(THEME_HINT, s_dim))),
+        chunks[2],
+    );
 }
 
 #[cfg(test)]

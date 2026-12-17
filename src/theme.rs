@@ -20,6 +20,12 @@ pub struct Theme {
     pub yellow: Color,
     pub purple: Color,
     pub heading: Color,
+    /// Background of popups such as the theme picker.
+    pub popup_bg: Color,
+    /// Border of popups.
+    pub popup_border: Color,
+    /// Background of the highlighted row in popups.
+    pub cursor_bg: Color,
 }
 
 pub fn current() -> Theme {
@@ -112,6 +118,9 @@ fn fallback() -> Theme {
         yellow: hex(0xff, 0xc7, 0x77),
         purple: hex(0xfc, 0xa7, 0xea),
         heading: hex(0x82, 0xaa, 0xff),
+        popup_bg: hex(0x1e, 0x20, 0x30),
+        popup_border: hex(0x39, 0x4b, 0x70),
+        cursor_bg: hex(0x2f, 0x33, 0x4d),
     }
 }
 
@@ -176,11 +185,17 @@ fn parse_theme(content: &str) -> Option<Theme> {
     let color = |name: &str| -> Option<Color> { colors.get(name).copied() };
 
     let accent = resolve("accent").unwrap_or(hex(0xc0, 0x99, 0xff));
+    // The first palette color present among `names`, as cairn resolves them.
+    let first = |names: &[&str]| names.iter().find_map(|name| color(name));
+    let bg = resolve("background")
+        .or_else(|| color("bg"))
+        .unwrap_or(hex(0x22, 0x24, 0x36));
+    let border = resolve("border")
+        .or_else(|| color("fg_muted"))
+        .unwrap_or(hex(0x3b, 0x42, 0x61));
 
     Some(Theme {
-        bg: resolve("background")
-            .or_else(|| color("bg"))
-            .unwrap_or(hex(0x22, 0x24, 0x36)),
+        bg,
         fg: resolve("text")
             .or_else(|| color("fg"))
             .unwrap_or(hex(0xc8, 0xd3, 0xf5)),
@@ -192,9 +207,7 @@ fn parse_theme(content: &str) -> Option<Theme> {
             .or_else(|| resolve("heading"))
             .unwrap_or(accent),
         key: resolve("key").or_else(|| color("cyan")).unwrap_or(accent),
-        border: resolve("border")
-            .or_else(|| color("fg_muted"))
-            .unwrap_or(hex(0x3b, 0x42, 0x61)),
+        border,
         red: color("red").unwrap_or(hex(0xff, 0x75, 0x7f)),
         green: color("green").unwrap_or(hex(0xc3, 0xe8, 0x8d)),
         yellow: color("yellow").unwrap_or(hex(0xff, 0xc7, 0x77)),
@@ -203,6 +216,15 @@ fn parse_theme(content: &str) -> Option<Theme> {
             .or_else(|| color("mauve"))
             .unwrap_or(hex(0xfc, 0xa7, 0xea)),
         heading: resolve("heading").unwrap_or(hex(0x82, 0xaa, 0xff)),
+        popup_bg: resolve("popup_bg")
+            .or_else(|| first(&["bg_dark", "mantle"]))
+            .unwrap_or(bg),
+        popup_border: resolve("popup_border")
+            .or_else(|| first(&["blue7", "lavender", "blue"]))
+            .unwrap_or(border),
+        cursor_bg: resolve("cursor_bg")
+            .or_else(|| first(&["bg_highlight", "surface0", "surface1"]))
+            .unwrap_or(border),
     })
 }
 
@@ -270,6 +292,28 @@ heading = "blue"
         assert_eq!(theme.purple, hex(0xfc, 0xa7, 0xea));
         assert_ne!(theme.accent, theme.selection);
         assert_ne!(theme.selection, theme.key);
+    }
+
+    #[test]
+    fn popup_colors_follow_cairn_resolution() {
+        // Explicit [ui] keys win; otherwise the palette names cairn uses.
+        let tokyo = parse_theme(
+            "[colors]\nbg = \"#222436\"\nbg_dark = \"#1e2030\"\nbg_highlight = \"#2f334d\"\n\
+             blue7 = \"#394b70\"\n[ui]\ncursor_bg = \"bg_highlight\"\n",
+        )
+        .unwrap();
+        assert_eq!(tokyo.popup_bg, hex(0x1e, 0x20, 0x30));
+        assert_eq!(tokyo.popup_border, hex(0x39, 0x4b, 0x70));
+        assert_eq!(tokyo.cursor_bg, hex(0x2f, 0x33, 0x4d));
+
+        let catppuccin = parse_theme(
+            "[colors]\nmantle = \"#292c3c\"\nsurface0 = \"#414559\"\nlavender = \"#babbf1\"\n\
+             orange = \"#ff8800\"\n[ui]\npopup_border = \"orange\"\n",
+        )
+        .unwrap();
+        assert_eq!(catppuccin.popup_bg, hex(0x29, 0x2c, 0x3c));
+        assert_eq!(catppuccin.popup_border, hex(0xff, 0x88, 0x00));
+        assert_eq!(catppuccin.cursor_bg, hex(0x41, 0x45, 0x59));
     }
 
     #[test]

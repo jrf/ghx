@@ -9,11 +9,12 @@ use crossterm::event::{self, Event, KeyCode, KeyModifiers};
 use ratatui::{
     DefaultTerminal, Frame,
     layout::{Constraint, Layout, Rect},
-    style::{Modifier, Style},
+    style::Style,
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph},
+    widgets::{Block, Borders},
 };
 use std::time::Duration;
+use ui::picker::{Picker, PickerRow};
 use ui::*;
 
 fn main() -> anyhow::Result<()> {
@@ -61,43 +62,25 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> anyhow::Result<()> {
         if let Event::Key(key) = event::read()? {
             // Repository source picker input
             if app.source_picker.visible {
-                if app.source_picker.filtering {
-                    match key.code {
-                        KeyCode::Esc => app.source_picker.clear_filter(&app.repo_list),
-                        KeyCode::Backspace => {
-                            app.source_picker.on_filter_backspace(&app.repo_list);
-                        }
-                        KeyCode::Up => app.source_picker.move_up(),
-                        KeyCode::Down => app.source_picker.move_down(),
-                        KeyCode::Enter => {
-                            if let Some(index) = app.source_picker.selected_source_index() {
-                                app.source_picker.close();
-                                app.select_repo_source(index);
-                            }
-                        }
-                        KeyCode::Char(c) => {
-                            app.source_picker.on_filter_key(c, &app.repo_list);
-                        }
-                        _ => {}
-                    }
-                } else {
-                    match key.code {
-                        KeyCode::Char('j') | KeyCode::Down => app.source_picker.move_down(),
-                        KeyCode::Char('k') | KeyCode::Up => app.source_picker.move_up(),
-                        KeyCode::Char('g') | KeyCode::Home => app.source_picker.move_to_first(),
-                        KeyCode::Char('G') | KeyCode::End => app.source_picker.move_to_last(),
-                        KeyCode::Char('/') => app.source_picker.start_filtering(),
-                        KeyCode::Enter => {
-                            if let Some(index) = app.source_picker.selected_source_index() {
-                                app.source_picker.close();
-                                app.select_repo_source(index);
-                            }
-                        }
-                        KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('s') => {
+                // Typing filters, so moving uses the arrows (or Ctrl-p/Ctrl-n).
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                match key.code {
+                    KeyCode::Down => app.source_picker.move_down(),
+                    KeyCode::Char('n') if ctrl => app.source_picker.move_down(),
+                    KeyCode::Up => app.source_picker.move_up(),
+                    KeyCode::Char('p') if ctrl => app.source_picker.move_up(),
+                    KeyCode::Home => app.source_picker.move_to_first(),
+                    KeyCode::End => app.source_picker.move_to_last(),
+                    KeyCode::Enter => {
+                        if let Some(index) = app.source_picker.selected_source_index() {
                             app.source_picker.close();
+                            app.select_repo_source(index);
                         }
-                        _ => {}
                     }
+                    KeyCode::Esc => app.source_picker.close(),
+                    KeyCode::Backspace => app.source_picker.on_filter_backspace(&app.repo_list),
+                    KeyCode::Char(c) if !ctrl => app.source_picker.on_filter_key(c, &app.repo_list),
+                    _ => {}
                 }
                 continue;
             }
@@ -352,6 +335,12 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> anyhow::Result<()> {
                     KeyCode::Char('m') if app.tab == Tab::Notifications => {
                         app.notif_list.mark_selected_read();
                     }
+                    KeyCode::Char(']') if app.tab == Tab::Repos => {
+                        app.repo_list.select_next_source();
+                    }
+                    KeyCode::Char('[') if app.tab == Tab::Repos => {
+                        app.repo_list.select_previous_source();
+                    }
                     KeyCode::Char('r') if app.tab == Tab::Lists => {
                         app.lists_view.retry();
                     }
@@ -361,12 +350,6 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> anyhow::Result<()> {
                         Tab::Search => app.search.editing = true,
                         Tab::Notifications => app.notif_list.filtering = true,
                     },
-                    KeyCode::Char(']') if app.tab == Tab::Repos => {
-                        app.repo_list.select_next_source();
-                    }
-                    KeyCode::Char('[') if app.tab == Tab::Repos => {
-                        app.repo_list.select_previous_source();
-                    }
                     KeyCode::Enter => app.on_enter(),
                     KeyCode::Tab => app.next_tab(),
                     KeyCode::BackTab => app.prev_tab(),
@@ -1044,98 +1027,31 @@ fn draw_actions(f: &mut Frame, app: &App, area: Rect) {
 
 const THEME_HINT: &str = " ↑↓ preview  enter select  esc cancel";
 
-/// Width that fits the longest theme name, the row prefix and the hint line.
-fn theme_picker_content_width(app: &App) -> u16 {
-    let longest = app
-        .themes
-        .iter()
-        .map(|(name, _)| name.chars().count())
-        .max()
-        .unwrap_or(0);
-    (longest + 3).max(THEME_HINT.chars().count()) as u16 + 1
-}
-
-/// Mirrors cairn's theme popup: filter line, matches, hint, no gaps.
 fn draw_theme_picker(f: &mut Frame, app: &App, area: Rect) {
-    let t = theme::current();
-    // Sized to the whole catalog (not the current matches), so the box keeps
-    // its size while you type.
-    let rows = app.themes.len().max(1) as u16;
-    let height = (rows + 4).min(area.height.saturating_sub(2)).max(5);
-    let width = (theme_picker_content_width(app) + 2).min(area.width.saturating_sub(4));
-    let popup = Rect::new(
-        area.x + area.width.saturating_sub(width) / 2,
-        area.y + area.height.saturating_sub(height) / 2,
-        width,
-        height.min(area.height),
-    );
-
-    f.render_widget(Clear, popup);
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .style(Style::default().bg(t.popup_bg))
-        .border_style(Style::default().fg(t.popup_border))
-        .title(" Theme ")
-        .title_style(Style::default().fg(t.accent).add_modifier(Modifier::BOLD));
-    let inner = block.inner(popup);
-    f.render_widget(block, popup);
-
-    let chunks = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Min(1),
-        Constraint::Length(1),
-    ])
-    .split(inner);
-
-    let s_text = Style::default().fg(t.fg);
-    let s_dim = Style::default().fg(t.dim);
-
-    let filter_line = if app.theme_filter.is_empty() {
-        Line::from(Span::styled(" type to filter...", s_dim))
-    } else {
-        Line::from(vec![
-            Span::styled(" > ", Style::default().fg(t.accent)),
-            Span::styled(app.theme_filter.as_str(), s_text),
-        ])
-    };
-    f.render_widget(Paragraph::new(filter_line), chunks[0]);
-
-    let max_visible = usize::from(chunks[1].height).max(1);
-    let scroll = app
-        .theme_selected
-        .saturating_sub(max_visible.saturating_sub(1));
-
-    let mut lines: Vec<Line> = app
+    let rows = app
         .theme_filtered
         .iter()
-        .map(|&index| &app.themes[index].0)
-        .enumerate()
-        .skip(scroll)
-        .take(max_visible)
-        .map(|(i, name)| {
-            let is_selected = i == app.theme_selected;
-            let prefix = if is_selected { " > " } else { "   " };
-            let style = if is_selected {
-                Style::default()
-                    .fg(t.fg)
-                    .bg(t.cursor_bg)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                s_text
-            };
-            Line::from(Span::styled(format!("{prefix}{name}"), style))
+        .map(|&index| PickerRow {
+            label: &app.themes[index].0,
+            note: None,
         })
         .collect();
-    if lines.is_empty() {
-        lines.push(Line::from(Span::styled("   no matching theme", s_dim)));
+    Picker {
+        title: "Theme",
+        hint: THEME_HINT,
+        empty_message: "no matching theme",
+        filter: &app.theme_filter,
+        rows,
+        selected: app.theme_selected,
+        total_rows: app.themes.len(),
+        content_width: app
+            .themes
+            .iter()
+            .map(|(name, _)| name.chars().count())
+            .max()
+            .unwrap_or(0),
     }
-    f.render_widget(Paragraph::new(lines), chunks[1]);
-
-    f.render_widget(
-        Paragraph::new(Line::from(Span::styled(THEME_HINT, s_dim))),
-        chunks[2],
-    );
+    .render(f, area);
 }
 
 #[cfg(test)]

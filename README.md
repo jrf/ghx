@@ -71,7 +71,7 @@ ghx              # jump straight to issues/PRs for this repo
 | `Enter` | Select / drill down |
 | `Esc` / `Backspace` | Go back |
 | `Tab` | Switch tabs |
-| `s` | Choose My Repos, Starred, or an organization |
+| `s` | Choose My Repos, Starred, or an organization (type to filter) |
 | `[` / `]` | Switch to the previous or next repository source |
 | `o` | Open in browser |
 | `r` | Toggle body-only reader in issue/PR detail, or retry GitHub Lists after an error |

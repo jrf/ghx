@@ -5,6 +5,7 @@ use crate::ui::account_picker::AccountPicker;
 use crate::ui::item_detail::ItemDetailView;
 use crate::ui::lists_view::ListsView;
 use crate::ui::notif_list::NotifList;
+use crate::ui::picker::filter_indices;
 use crate::ui::repo_detail::RepoDetailView;
 use crate::ui::repo_list::RepoList;
 use crate::ui::search::SearchView;
@@ -136,21 +137,10 @@ impl App {
     /// Keep themes whose name contains every typed word ("night moon" finds
     /// "tokyo night moon"), ignoring case.
     fn rebuild_theme_filter(&mut self) {
-        let terms: Vec<String> = self
-            .theme_filter
-            .split_whitespace()
-            .map(str::to_lowercase)
-            .collect();
-        self.theme_filtered = self
-            .themes
-            .iter()
-            .enumerate()
-            .filter(|(_, (name, _))| {
-                let name = name.replace('-', " ").to_lowercase();
-                terms.iter().all(|term| name.contains(term))
-            })
-            .map(|(i, _)| i)
-            .collect();
+        self.theme_filtered = filter_indices(
+            self.themes.iter().map(|(name, _)| name.as_str()),
+            &self.theme_filter,
+        );
         self.theme_selected = 0;
     }
 

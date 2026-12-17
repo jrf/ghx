@@ -2,6 +2,7 @@ pub mod account_picker;
 pub mod item_detail;
 pub mod lists_view;
 pub mod notif_list;
+pub mod picker;
 pub mod repo_detail;
 pub mod repo_list;
 pub mod search;
